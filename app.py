@@ -343,6 +343,61 @@ def index():
                            asset_rev=_ASSET_REV)
 
 
+# --- cold-run guard --------------------------------------------------------
+# The newest calendar date is today, and today has no Postgres snapshot
+# until the post-close warm writes one. Screening it therefore takes the
+# live path: one Yahoo fetch per ticker across a ~8,000-name universe, on a
+# single free-tier worker. That runs for many minutes, so the gateway gives
+# up long before any JSON comes back — the HTTP 502 the screener returns.
+# The on-disk price cache that would make the live path quick lives on an
+# ephemeral disk and is wiped whenever the instance spins down, so a cold
+# cache is the normal state rather than the exception.
+#
+# So: when the requested date has no snapshot AND the price cache for the
+# requested universe is mostly cold, serve the newest snapshot date instead
+# and label the response, rather than starting a run that cannot finish.
+# `live=1` forces the slow path for a caller that really wants today.
+_COLD_RUN_MIN_TICKERS = 250      # below this a live run finishes in seconds
+_COLD_RUN_WARM_RATIO = 0.5       # at least half warm == live run is viable
+
+
+def _cold_run_guard(params: dict) -> dict:
+    """Decide whether running `params` live would be a doomed cold run.
+
+    Returns {"cold": bool, "fallback": date|None, "universe": int}. `cold`
+    is False whenever the live run is affordable (warm cache, small list,
+    or the date already has a snapshot to stream)."""
+    out = {"cold": False, "fallback": None, "universe": 0}
+    if not snapshots.enabled():
+        return out                      # no snapshots configured: nothing to fall back to
+    target = params.get("as_of_date_resolved")
+    if target and snapshots.has_date(target):
+        return out                      # snapshot fast path handles it
+    from tickers import universe as build_universe
+    try:
+        tickers = build_universe(list(params["lists"]))
+    except Exception as exc:
+        log.warning("cold-run guard: universe lookup failed: %s", exc)
+        return out
+    out["universe"] = len(tickers)
+    if len(tickers) < _COLD_RUN_MIN_TICKERS:
+        return out
+    try:
+        cov = screener.cache_status(tickers)
+    except Exception as exc:
+        log.warning("cold-run guard: cache_status failed: %s", exc)
+        return out
+    total = max(1, int(cov.get("total") or 0))
+    if int(cov.get("warm") or 0) / total >= _COLD_RUN_WARM_RATIO:
+        return out
+    out["cold"] = True
+    dates = snapshots.available_dates(1)
+    newest = str(dates[0]) if dates else None
+    if newest and newest != target:
+        out["fallback"] = newest
+    return out
+
+
 @app.route("/api/screen")
 def api_screen():
     try:
@@ -355,6 +410,40 @@ def api_screen():
 
 def _api_screen_impl():
     params = _parse_params()
+
+    requested_date = params.get("as_of_date_resolved")
+    note: str | None = None
+    if (request.args.get("live") or "").strip().lower() not in ("1", "true", "yes"):
+        guard = _cold_run_guard(params)
+        if guard["cold"] and guard["fallback"]:
+            params["as_of_date_resolved"] = guard["fallback"]
+            try:
+                calendar = screener._calendar_dates(screener.MAX_AS_OF_OFFSET + 1)
+                params["as_of_offset"] = calendar.index(guard["fallback"])
+            except ValueError:
+                pass
+            note = (
+                f"{requested_date or 'The latest date'} has no snapshot yet and the "
+                f"price cache is cold, so a live run over {guard['universe']:,} tickers "
+                f"would time out. Showing {guard['fallback']} instead — click "
+                "Warm cache, then re-run, to screen today."
+            )
+            log.info("cold-run guard: serving %s instead of %s",
+                     guard["fallback"], requested_date)
+        elif guard["cold"]:
+            log.warning("cold-run guard: no snapshot to fall back to for %s",
+                        requested_date)
+            return jsonify({
+                "error": (
+                    f"The price cache is cold and there is no snapshot for "
+                    f"{requested_date or 'the selected date'}. Click Warm cache "
+                    "and re-run — a live run over "
+                    f"{guard['universe']:,} tickers would time out."
+                ),
+                "cold_cache": True,
+                "results": [],
+            }), 503
+
     key = _cache_key(params)
     now = time.time()
 
@@ -367,6 +456,8 @@ def _api_screen_impl():
                 "cached": True,
                 "params": {**params, "lists": list(params["lists"])},
                 "as_of_date": cached_payload[0]["as_of_date"] if cached_payload else None,
+                "requested_date": requested_date,
+                "note": note,
             })
 
     started = time.time()
@@ -436,6 +527,8 @@ def _api_screen_impl():
         "cached": False,
         "params": serializable_params,
         "as_of_date": summary_date,
+        "requested_date": requested_date,
+        "note": note,
         "elapsed_sec": round(elapsed, 1),
     })
 

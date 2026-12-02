@@ -1099,15 +1099,28 @@ async function runScreen() {
   updateHighHeader();
   try {
     const res = await fetch('/api/screen?' + buildQuery(), { signal: _screenAbort.signal });
-    if (!res.ok) throw new Error('HTTP ' + res.status);
+    if (!res.ok) {
+      // The server explains a refused cold run (503) in JSON — show that
+      // rather than a bare status code.
+      let detail = '';
+      try { detail = (await res.json()).error || ''; } catch (e) { /* not JSON */ }
+      throw new Error(detail || 'HTTP ' + res.status);
+    }
     const data = await res.json();
     lastResults = data.results || [];
     renderTable();
     if (els.asOfLabel) {
       const d = data.as_of_date || (asOfSelect && asOfSelect.options[asOfSelect.selectedIndex]?.text) || '';
-      els.asOfLabel.textContent = d ? `as of ${d}` : '';
+      // `note` is set when the server served an older snapshot date because
+      // the requested one would have needed a cold full-universe run.
+      els.asOfLabel.textContent = d ? `as of ${d}${data.note ? ' ⚠' : ''}` : '';
+      els.asOfLabel.title = data.note || '';
     }
     setStatus(data.cached ? 'cached' : `done in ${data.elapsed_sec || '?'}s`);
+    if (data.note) {
+      els.body.insertAdjacentHTML('afterbegin',
+        `<tr class="empty"><td colspan="${emptyColspan()}">${escapeHtml(data.note)}</td></tr>`);
+    }
     if (asOfSelect && asOfSelect.options.length <= 1) loadDates();
   } catch (err) {
     if (err && err.name === 'AbortError') {
